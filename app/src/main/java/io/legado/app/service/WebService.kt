@@ -111,8 +111,10 @@ class WebService : BaseService() {
                 val addressList = NetworkUtils.getLocalIPAddress()
                 if (addressList.any()) {
                     if (httpServer?.isAlive != true) {
-                        // 网络就绪或服务异常时自动(重)启web服务
-                        upWebServer()
+                        // 网络就绪或服务异常时自动(重)启web服务, 开关已关闭则不再启动
+                        if (appCtx.getPrefBoolean(PreferKey.webService, false)) {
+                            upWebServer()
+                        }
                     } else {
                         notificationList.clear()
                         notificationList.addAll(addressList.map { address ->
@@ -146,6 +148,14 @@ class WebService : BaseService() {
                 terminalStopJob?.cancel()
                 terminalStopJob = null
                 stopping = false
+                // START_STICKY会在进程被杀后自动重启服务(intent为null),
+                // 此时若开关偏好已关闭则不再自动启动, 避免服务运行状态与开关不一致
+                if (intent == null &&
+                    !appCtx.getPrefBoolean(PreferKey.webService, false)
+                ) {
+                    stopSelf()
+                    return super.onStartCommand(intent, flags, startId)
+                }
                 upWebServer()
             }
         }
