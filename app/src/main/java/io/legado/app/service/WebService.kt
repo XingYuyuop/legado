@@ -17,11 +17,13 @@ import io.legado.app.constant.NotificationId
 import io.legado.app.constant.PreferKey
 import io.legado.app.receiver.NetworkChangedListener
 import io.legado.app.utils.NetworkUtils
+import io.legado.app.utils.LogUtils
 import io.legado.app.utils.applyPromotedProgress
 import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.getPrefInt
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.printOnDebug
+import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.sendToClip
 import io.legado.app.utils.servicePendingIntent
 import io.legado.app.utils.startForegroundServiceCompat
@@ -42,6 +44,7 @@ import java.io.IOException
 class WebService : BaseService() {
 
     companion object {
+        private const val TAG = "WebService"
         private const val TERMINAL_NOTIFICATION_DURATION = 4_500L
 
         var isRun = false
@@ -97,30 +100,38 @@ class WebService : BaseService() {
         stopping = false
         if (useWakeLock) {
             wakeLock.acquire()
-            wifiLock?.acquire()
         }
+        // WiFi锁始终获取, 防止WiFi省电休眠导致局域网设备无法访问web页面
+        wifiLock?.acquire()
         isRun = true
         upTile(true)
         networkChangedListener.register()
         networkChangedListener.onNetworkChanged = {
             if (!stopping) {
                 val addressList = NetworkUtils.getLocalIPAddress()
-                notificationList.clear()
                 if (addressList.any()) {
-                    notificationList.addAll(addressList.map { address ->
-                        getString(
-                            R.string.http_ip,
-                            address.hostAddress,
-                            getPort()
-                        )
-                    })
-                    hostAddress = notificationList.first()
+                    if (httpServer?.isAlive != true) {
+                        // 网络就绪或服务异常时自动(重)启web服务
+                        upWebServer()
+                    } else {
+                        notificationList.clear()
+                        notificationList.addAll(addressList.map { address ->
+                            getString(
+                                R.string.http_ip,
+                                address.hostAddress,
+                                getPort()
+                            )
+                        })
+                        hostAddress = notificationList.first()
+                        startForegroundNotification()
+                        postEvent(EventBus.WEB_SERVICE, hostAddress)
+                    }
                 } else {
                     hostAddress = getString(R.string.network_connection_unavailable)
+                    notificationList.clear()
                     notificationList.add(hostAddress)
+                    startForegroundNotification()
                 }
-                startForegroundNotification()
-                postEvent(EventBus.WEB_SERVICE, hostAddress)
             }
         }
     }
@@ -148,8 +159,8 @@ class WebService : BaseService() {
         super.onDestroy()
         if (useWakeLock) {
             wakeLock.release()
-            wifiLock?.release()
         }
+        wifiLock?.release()
         networkChangedListener.unRegister()
         isRun = false
         stopServers()
@@ -202,9 +213,9 @@ class WebService : BaseService() {
         val addressList = NetworkUtils.getLocalIPAddress()
         if (addressList.any()) {
             val port = getPort()
-            httpServer = HttpServer(port)
-            webSocketServer = WebSocketServer(port + 1)
             try {
+                httpServer = HttpServer(port)
+                webSocketServer = WebSocketServer(port + 1)
                 httpServer?.start()
                 webSocketServer?.start(1000 * 30) // 通信超时设置
                 notificationList.clear()
@@ -217,16 +228,23 @@ class WebService : BaseService() {
                 })
                 hostAddress = notificationList.first()
                 isRun = true
+                LogUtils.d(TAG) { "web server start: $hostAddress" }
                 postEvent(EventBus.WEB_SERVICE, hostAddress)
                 startForegroundNotification()
             } catch (e: IOException) {
+                LogUtils.d(TAG) { "web server start error\n${e.stackTraceStr}" }
                 toastOnUi(e.localizedMessage ?: "")
                 e.printOnDebug()
                 stopSelf()
             }
         } else {
+            // 冷启动时网络可能未就绪, 等待网络变化后由onNetworkChanged自动启动
             toastOnUi("web service cant start, no ip address")
-            stopSelf()
+            LogUtils.d(TAG) { "web server wait for network" }
+            hostAddress = getString(R.string.network_connection_unavailable)
+            notificationList.clear()
+            notificationList.add(hostAddress)
+            startForegroundNotification()
         }
     }
 

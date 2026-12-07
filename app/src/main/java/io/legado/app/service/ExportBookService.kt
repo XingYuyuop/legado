@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
@@ -91,6 +92,7 @@ import me.ag2s.epublib.epub.EpubWriterProcessor
 import me.ag2s.epublib.util.ResourceUtil
 import splitties.init.appCtx
 import splitties.systemservices.notificationManager
+import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
@@ -980,21 +982,38 @@ class ExportBookService : BaseService() {
 
     private fun setCover(book: Book, epubBook: EpubBook) {
         kotlin.runCatching {
-            val request = Glide.with(this)
-                .asFile()
-                .load(book.getDisplayCover())
+            val options = RequestOptions().disallowHardwareConfig()
             book.getCoverSourceOrigin()?.let { sourceOrigin ->
-                request.apply(
-                    RequestOptions().set(OkHttpModelLoader.sourceOriginOption, sourceOrigin)
-                )
+                options.set(OkHttpModelLoader.sourceOriginOption, sourceOrigin)
             }
-            val file = request
+            val bitmap = Glide.with(this)
+                .asBitmap()
+                .load(book.getDisplayCover())
+                .apply(options)
                 .submit()
                 .get()
-            val provider = LazyResourceProvider { _ ->
-                file.inputStream()
+            /**
+             * 网络封面图常带有损坏的EXIF/XMP元数据或EXIF orientation标记,
+             * 部分阅读器按元数据渲染会导致封面倒悬或显示异常。
+             * 重新编码为干净的基线JPEG, 剥离全部元数据(Glide解码时已应用EXIF方向)。
+             */
+            val drawBitmap = if (bitmap.hasAlpha()) {
+                Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.WHITE)
+                    Canvas(this).drawBitmap(bitmap, 0f, 0f, null)
+                }
+            } else {
+                bitmap
             }
-            epubBook.coverImage = LazyResource(provider, "Images/cover.jpg")
+            val imageBytes = ByteArrayOutputStream().use { baos ->
+                drawBitmap.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+                baos.toByteArray()
+            }
+            val provider = LazyResourceProvider { _ ->
+                imageBytes.inputStream()
+            }
+            epubBook.coverImage =
+                LazyResource(provider, imageBytes.size.toLong(), "Images/cover.jpg")
         }.onFailure {
             AppLog.put("《${book.name}》获取书籍封面出错\n${it.localizedMessage}", it)
         }
