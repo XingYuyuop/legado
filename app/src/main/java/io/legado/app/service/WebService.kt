@@ -192,12 +192,9 @@ class WebService : BaseService() {
     }
 
     private fun stopServers() {
-        if (httpServer?.isAlive == true) {
-            httpServer?.stop()
-        }
-        if (webSocketServer?.isAlive == true) {
-            webSocketServer?.stop()
-        }
+        // 无条件stop, isAlive为false时socket可能仍绑定端口(如accept线程已死亡), 不stop会导致端口泄漏EADDRINUSE
+        runCatching { httpServer?.stop() }
+        runCatching { webSocketServer?.stop() }
         httpServer = null
         webSocketServer = null
     }
@@ -205,11 +202,12 @@ class WebService : BaseService() {
     private fun upWebServer() {
         if (stopping) return
         if (httpServer?.isAlive == true) {
-            httpServer?.stop()
+            // 已在运行, 直接刷新通知, 避免stop后立刻重bind引发EADDRINUSE
+            hostAddress = notificationList.firstOrNull() ?: hostAddress
+            startForegroundNotification()
+            return
         }
-        if (webSocketServer?.isAlive == true) {
-            webSocketServer?.stop()
-        }
+        stopServers()
         val addressList = NetworkUtils.getLocalIPAddress()
         if (addressList.any()) {
             val port = getPort()
