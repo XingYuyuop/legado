@@ -23,6 +23,7 @@ import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.getPrefInt
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.printOnDebug
+import io.legado.app.utils.putPrefBoolean
 import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.sendToClip
 import io.legado.app.utils.servicePendingIntent
@@ -160,6 +161,22 @@ class WebService : BaseService() {
             }
         }
         return super.onStartCommand(intent, flags, startId)
+    }
+
+    /**
+     * 用户关闭程序(从最近任务划掉等)时自动关闭web服务:
+     * 关闭开关偏好并停止服务, 下次进入程序保持web服务关闭状态,
+     * 同时避免START_STICKY自动重启重新绑定端口导致开关状态不一致
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopping = true
+        appCtx.putPrefBoolean(PreferKey.webService, false)
+        stopServers()
+        isRun = false
+        hostAddress = ""
+        postEvent(EventBus.WEB_SERVICE, "")
+        upTile(false)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
