@@ -6,6 +6,9 @@ import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.lifecycleScope
 import io.legado.app.R
@@ -177,6 +180,14 @@ class WebService : BaseService() {
         postEvent(EventBus.WEB_SERVICE, "")
         upTile(false)
         super.onTaskRemoved(rootIntent)
+        // 关闭程序时若端口仍被残留监听占用(清理异常会导致下次开启EADDRINUSE),
+        // 强制终止进程释放socket, 保证下次进入程序web服务可正常开启
+        if (!isPortFree(getPort()) || !isPortFree(getPort() + 1)) {
+            val msg = "port still occupied on task removed, force exit"
+            LogUtils.e(TAG, msg)
+            Log.e(TAG, msg)
+            Runtime.getRuntime().exit(0)
+        }
     }
 
     override fun onDestroy() {
@@ -219,11 +230,35 @@ class WebService : BaseService() {
     }
 
     private fun stopServers() {
-        // 无条件stop, isAlive为false时socket可能仍绑定端口(如accept线程已死亡), 不stop会导致端口泄漏EADDRINUSE
-        runCatching { httpServer?.stop() }
-        runCatching { webSocketServer?.stop() }
+        val http = httpServer
+        val ws = webSocketServer
         httpServer = null
         webSocketServer = null
+        // 无条件stop, isAlive为false时socket可能仍绑定端口(如accept线程已死亡), 不stop会导致端口泄漏EADDRINUSE
+        runCatching { http?.stop() }
+        runCatching { ws?.stop() }
+        // 验证端口确实释放, 残留监听会使下次开启报EADDRINUSE
+        val port = getPort()
+        repeat(5) {
+            if (isPortFree(port) && isPortFree(port + 1)) return
+            runCatching { http?.stop() }
+            runCatching { ws?.stop() }
+            Thread.sleep(50)
+        }
+        val msg = "web port $port/${port + 1} still occupied after stop"
+        LogUtils.e(TAG, msg)
+        Log.e(TAG, msg)
+    }
+
+    private fun isPortFree(port: Int): Boolean {
+        return runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(port))
+                close()
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun upWebServer() {
@@ -258,6 +293,7 @@ class WebService : BaseService() {
                 startForegroundNotification()
             } catch (e: IOException) {
                 LogUtils.d(TAG) { "web server start error\n${e.stackTraceStr}" }
+                Log.e(TAG, "web server start failed", e)
                 toastOnUi(e.localizedMessage ?: "")
                 e.printOnDebug()
                 stopSelf()
