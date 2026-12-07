@@ -1,10 +1,19 @@
 package io.legado.app.web
 
 import fi.iki.elonen.NanoWSD
+import fi.iki.elonen.NanoHTTPD.ServerSocketFactory
 import io.legado.app.api.controller.BookSourceController
-import io.legado.app.web.socket.*
+import io.legado.app.web.socket.BookSearchWebSocket
+import io.legado.app.web.socket.BookSourceDebugWebSocket
+import io.legado.app.web.socket.RssSourceDebugWebSocket
+import io.legado.app.web.socket.noLookupServerSocketFactory
 
 class WebSocketServer(serverPort: Int) : NanoWSD(serverPort) {
+
+    override fun getServerSocketFactory(): ServerSocketFactory {
+        // 屏蔽NanoWSD对客户端IP的反向DNS(阻塞约3s)
+        return noLookupServerSocketFactory()
+    }
 
     override fun serve(session: IHTTPSession): Response {
         if (isWebsocketRequested(session)) {

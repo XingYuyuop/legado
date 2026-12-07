@@ -2,7 +2,9 @@ package io.legado.app.web
 
 import android.graphics.Bitmap
 import fi.iki.elonen.NanoHTTPD
+import fi.iki.elonen.NanoHTTPD.ServerSocketFactory
 import io.legado.app.api.ReturnData
+import io.legado.app.web.socket.noLookupServerSocketFactory
 import io.legado.app.api.controller.BookController
 import io.legado.app.api.controller.BookSourceController
 import io.legado.app.api.controller.BookSourceCheckController
@@ -26,6 +28,11 @@ import java.util.zip.GZIPOutputStream
 
 class HttpServer(port: Int) : NanoHTTPD(port) {
     private val assetsWeb = AssetsWeb("web")
+
+    override fun getServerSocketFactory(): ServerSocketFactory {
+        // 屏蔽NanoHTTPD对客户端IP的反向DNS(阻塞约3s), web页面首次加载缓慢的根源
+        return noLookupServerSocketFactory()
+    }
 
     override fun serve(session: IHTTPSession): Response {
         var returnData: ReturnData? = null
