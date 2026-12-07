@@ -5,8 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.system.Os
 import android.util.Log
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import androidx.core.app.NotificationCompat
@@ -97,6 +102,7 @@ class WebService : BaseService() {
     private val networkChangedListener by lazy {
         NetworkChangedListener(this)
     }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @SuppressLint("WakelockTimeout")
     override fun onCreate() {
@@ -111,32 +117,37 @@ class WebService : BaseService() {
         upTile(true)
         networkChangedListener.register()
         networkChangedListener.onNetworkChanged = {
-            if (!stopping) {
-                val addressList = NetworkUtils.getLocalIPAddress()
-                if (addressList.any()) {
-                    if (httpServer?.isAlive != true) {
-                        // 网络就绪或服务异常时自动(重)启web服务, 开关已关闭则不再启动
-                        if (appCtx.getPrefBoolean(PreferKey.webService, false)) {
-                            upWebServer()
+            // 回调在系统ConnectivityThread上执行, 必须切回主线程,
+            // 否则与UI开关并发进入upWebServer会导致已绑定端口的server对象被覆盖,
+            // 形成无法stop的僵尸监听(EADDRINUSE且页面状态混乱)
+            mainHandler.post {
+                if (!stopping) {
+                    val addressList = NetworkUtils.getLocalIPAddress()
+                    if (addressList.any()) {
+                        if (httpServer?.isAlive != true) {
+                            // 网络就绪或服务异常时自动(重)启web服务, 开关已关闭则不再启动
+                            if (appCtx.getPrefBoolean(PreferKey.webService, false)) {
+                                upWebServer()
+                            }
+                        } else {
+                            notificationList.clear()
+                            notificationList.addAll(addressList.map { address ->
+                                getString(
+                                    R.string.http_ip,
+                                    address.hostAddress,
+                                    getPort()
+                                )
+                            })
+                            hostAddress = notificationList.first()
+                            startForegroundNotification()
+                            postEvent(EventBus.WEB_SERVICE, hostAddress)
                         }
                     } else {
+                        hostAddress = getString(R.string.network_connection_unavailable)
                         notificationList.clear()
-                        notificationList.addAll(addressList.map { address ->
-                            getString(
-                                R.string.http_ip,
-                                address.hostAddress,
-                                getPort()
-                            )
-                        })
-                        hostAddress = notificationList.first()
+                        notificationList.add(hostAddress)
                         startForegroundNotification()
-                        postEvent(EventBus.WEB_SERVICE, hostAddress)
                     }
-                } else {
-                    hostAddress = getString(R.string.network_connection_unavailable)
-                    notificationList.clear()
-                    notificationList.add(hostAddress)
-                    startForegroundNotification()
                 }
             }
         }
@@ -261,6 +272,50 @@ class WebService : BaseService() {
         }.getOrDefault(false)
     }
 
+    /**
+     * 关闭本进程中监听指定端口的僵尸socket的文件描述符。
+     * 僵尸监听是对象已失联(引用丢失)但仍绑定端口的ServerSocket, 无法通过stop()释放,
+     * 通过/proc/net/tcp找到监听socket的inode, 再在/proc/self/fd中匹配并关闭对应fd
+     */
+    private fun closeZombieListener(port: Int): Boolean {
+        return runCatching {
+            val inodes = mutableSetOf<String>()
+            for (f in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
+                runCatching {
+                    File(f).readLines().drop(1).forEach { line ->
+                        val cols = line.trim().split(Regex("\\s+"))
+                        // 第4列状态0A=LISTEN, 第2列本地地址, 第10列inode
+                        if (cols.size > 9 && cols[3] == "0A") {
+                            val localPort = cols[1].substringAfterLast(':').toInt(16)
+                            if (localPort == port) {
+                                inodes.add(cols[9])
+                            }
+                        }
+                    }
+                }
+            }
+            if (inodes.isEmpty()) return false
+            var closed = false
+            File("/proc/self/fd").listFiles()?.forEach { fdFile ->
+                runCatching {
+                    val link = Os.readlink(fdFile.absolutePath)
+                    val m = Regex("^socket:\\[(\\d+)]$").find(link)
+                    if (m != null && m.groupValues[1] in inodes) {
+                        val fd = fdFile.name.toInt()
+                        ParcelFileDescriptor.adoptFd(fd).close()
+                        closed = true
+                    }
+                }
+            }
+            if (closed) {
+                val msg = "zombie listener on port $port closed via fd"
+                LogUtils.e(TAG, msg)
+                Log.e(TAG, msg)
+            }
+            closed
+        }.getOrDefault(false)
+    }
+
     private fun upWebServer() {
         if (stopping) return
         if (httpServer?.isAlive == true) {
@@ -273,6 +328,13 @@ class WebService : BaseService() {
         val addressList = NetworkUtils.getLocalIPAddress()
         if (addressList.any()) {
             val port = getPort()
+            // 端口被本进程的僵尸监听占用(对象已失联无法stop)时, 关闭其fd强制释放
+            if (!isPortFree(port)) {
+                closeZombieListener(port)
+            }
+            if (!isPortFree(port + 1)) {
+                closeZombieListener(port + 1)
+            }
             try {
                 httpServer = HttpServer(port)
                 webSocketServer = WebSocketServer(port + 1)
